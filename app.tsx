@@ -13,6 +13,7 @@ import {
   experimental_useCommandShortcut,
   useBbNavigate,
   useSdk,
+  useSettings,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import {
@@ -32,11 +33,34 @@ import {
   type KeybindingOverride,
 } from "./shortcuts";
 import { triggerVoiceInput, type VoiceActionComposer } from "./voice";
+import {
+  INITIAL_VOICE_SESSION_STATE,
+  VOICE_CANCEL_OR_SEND_SELECTOR,
+  VOICE_TEXT_DELIVERY_TIMEOUT_MS,
+  detectVoiceDomPhase,
+  hasOpenModalDialog,
+  isUserEditingKeyDown,
+  mutationMayAffectVoiceControls,
+  onAwaitTimerExpired,
+  onComposerChange,
+  onVoiceDomPhaseChange,
+  onVoiceSessionCancelled,
+  type VoiceSessionState,
+  type VoiceTransitionResult,
+  type VoiceValidationContext,
+} from "./voice-paragraph";
 
 const toggleListeners = new Set<() => void>();
+const voiceSendListeners = new Set<() => void>();
 
 export function requestToggleCheatsheet() {
   for (const listener of toggleListeners) {
+    listener();
+  }
+}
+
+function notifyVoiceSendRequested() {
+  for (const listener of voiceSendListeners) {
     listener();
   }
 }
@@ -50,6 +74,9 @@ function runVoiceCommand(
   mode: "toggle" | "send",
   composer?: VoiceActionComposer | null,
 ) {
+  if (mode === "send") {
+    notifyVoiceSendRequested();
+  }
   const outcome = triggerVoiceInput(mode, composer);
   if (outcome.action === "unavailable") {
     toast.info(
@@ -58,12 +85,193 @@ function runVoiceCommand(
   }
 }
 
+type ActiveComposer = ReturnType<typeof experimental_useActiveComposer>;
+
+function useVoiceAutoParagraph(
+  enabled: boolean,
+  activeComposer: ActiveComposer,
+) {
+  const activeComposerRef = useRef(activeComposer);
+  activeComposerRef.current = activeComposer;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
+  const stateRef = useRef<VoiceSessionState>(INITIAL_VOICE_SESSION_STATE);
+  const awaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearAwaitTimer = useCallback(() => {
+    if (awaitTimerRef.current !== null) {
+      clearTimeout(awaitTimerRef.current);
+      awaitTimerRef.current = null;
+    }
+  }, []);
+
+  const buildContext = useCallback((): VoiceValidationContext => {
+    const composer = activeComposerRef.current;
+    return {
+      enabled: enabledRef.current,
+      hasOpenDialog: hasOpenModalDialog(document),
+      composer: composer ? { key: composer.key, text: composer.text } : null,
+    };
+  }, []);
+
+  const applyTransition = useCallback(
+    (result: VoiceTransitionResult) => {
+      stateRef.current = result.state;
+      if (result.state.kind !== "awaiting_text") {
+        clearAwaitTimer();
+      }
+      if (result.action.type === "start_await_timer") {
+        clearAwaitTimer();
+        awaitTimerRef.current = setTimeout(() => {
+          awaitTimerRef.current = null;
+          stateRef.current = onAwaitTimerExpired(stateRef.current).state;
+        }, VOICE_TEXT_DELIVERY_TIMEOUT_MS);
+        return;
+      }
+      if (result.action.type === "append_and_focus") {
+        const composer = activeComposerRef.current;
+        if (!composer || composer.key !== result.action.composerKey) return;
+        try {
+          if (result.action.suffix.length > 0) {
+            composer.insert(result.action.suffix, { at: "end" });
+          }
+          composer.focus();
+        } catch {
+          // Ignore if composer became unavailable between render and effect
+        }
+      }
+    },
+    [clearAwaitTimer],
+  );
+
+  const cancelSession = useCallback(() => {
+    applyTransition(
+      onVoiceSessionCancelled(
+        stateRef.current,
+        detectVoiceDomPhase(document),
+        activeComposerRef.current?.key ?? null,
+      ),
+    );
+  }, [applyTransition]);
+
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined" || !document.body) {
+      clearAwaitTimer();
+      stateRef.current = INITIAL_VOICE_SESSION_STATE;
+      return;
+    }
+
+    const initialPhase = detectVoiceDomPhase(document);
+    if (initialPhase !== "idle") {
+      applyTransition(
+        onVoiceDomPhaseChange(stateRef.current, initialPhase, buildContext()),
+      );
+    }
+
+    const observer = new MutationObserver((records) => {
+      if (!mutationMayAffectVoiceControls(records)) return;
+      const phase = detectVoiceDomPhase(document);
+      applyTransition(
+        onVoiceDomPhaseChange(stateRef.current, phase, buildContext()),
+      );
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-label", "data-voice-transition"],
+      attributeOldValue: true,
+    });
+
+    const onClickCapture = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(VOICE_CANCEL_OR_SEND_SELECTOR)) {
+        cancelSession();
+      }
+    };
+
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (
+        stateRef.current.kind === "idle" ||
+        stateRef.current.kind === "suppressed"
+      ) {
+        return;
+      }
+      if (isUserEditingKeyDown(event)) {
+        cancelSession();
+      }
+    };
+
+    const onUserEdit = () => {
+      if (
+        stateRef.current.kind === "idle" ||
+        stateRef.current.kind === "suppressed"
+      ) {
+        return;
+      }
+      cancelSession();
+    };
+
+    document.addEventListener("click", onClickCapture, { capture: true });
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("input", onUserEdit);
+    document.addEventListener("paste", onUserEdit);
+    voiceSendListeners.add(cancelSession);
+
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("click", onClickCapture, { capture: true });
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("input", onUserEdit);
+      document.removeEventListener("paste", onUserEdit);
+      voiceSendListeners.delete(cancelSession);
+      clearAwaitTimer();
+      stateRef.current = INITIAL_VOICE_SESSION_STATE;
+    };
+  }, [enabled, applyTransition, buildContext, cancelSession, clearAwaitTimer]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const composer = activeComposerRef.current;
+    if (!composer) return;
+    return composer.onSubmitted(() => {
+      cancelSession();
+    });
+  }, [enabled, activeComposer?.key, cancelSession]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const state = stateRef.current;
+    if (state.kind === "idle") return;
+    if (
+      state.kind === "suppressed" &&
+      activeComposerRef.current?.key === state.composerKey
+    ) {
+      return;
+    }
+    applyTransition(
+      onComposerChange(state, buildContext(), detectVoiceDomPhase(document)),
+    );
+  }, [
+    enabled,
+    activeComposer?.key,
+    activeComposer?.text,
+    applyTransition,
+    buildContext,
+  ]);
+}
+
 function ShortcutsCheatsheetOverlay() {
   const sdk = useSdk();
   const navigate = useBbNavigate();
+  const { values: settings, isLoading: settingsLoading } = useSettings();
   const activeComposer = experimental_useActiveComposer();
   const activeComposerRef = useRef(activeComposer);
   activeComposerRef.current = activeComposer;
+
+  const autoParagraphEnabled =
+    !settingsLoading && settings?.autoParagraphAfterVoice !== false;
 
   const cheatsheetShortcut = experimental_useCommandShortcut("cheatsheet");
   const voiceToggleShortcut = experimental_useCommandShortcut("voice-toggle");
@@ -108,6 +316,10 @@ function ShortcutsCheatsheetOverlay() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [altSpaceBound]);
+
+  // Register after the Option+Space fallback so handled window hotkeys set
+  // event.defaultPrevented before voice auto-paragraph checks keydown events.
+  useVoiceAutoParagraph(autoParagraphEnabled, activeComposer);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);

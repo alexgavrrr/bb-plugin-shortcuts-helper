@@ -24,6 +24,8 @@
     "server.ts",
     "shortcuts.ts",
     "voice.ts",
+    "voice-paragraph.ts",
+    "voice-paragraph.test.ts",
     "app.tsx",
     "app.test.tsx",
     "components",

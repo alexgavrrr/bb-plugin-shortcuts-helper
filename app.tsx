@@ -9,6 +9,7 @@ import {
 import {
   definePluginApp,
   experimental_matchesShortcutKey,
+  experimental_useActiveComposer,
   experimental_useCommandShortcut,
   useBbNavigate,
   useSdk,
@@ -24,12 +25,13 @@ import { Icon } from "@/components/ui/icon";
 import {
   buildCheatsheetGroups,
   filterCheatsheetGroups,
+  formatShortcut,
   type CheatsheetGroup,
   type ExtraShortcutItem,
   type KeybindingEntry,
   type KeybindingOverride,
 } from "./shortcuts";
-import { triggerVoiceInput } from "./voice";
+import { triggerVoiceInput, type VoiceActionComposer } from "./voice";
 
 const toggleListeners = new Set<() => void>();
 
@@ -44,12 +46,28 @@ function isMacPlatform(): boolean {
   return /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
 }
 
+function runVoiceCommand(
+  mode: "toggle" | "send",
+  composer?: VoiceActionComposer | null,
+) {
+  const outcome = triggerVoiceInput(mode, composer);
+  if (outcome.action === "unavailable") {
+    toast.info(
+      "Кнопка записи голоса не найдена — откройте чат с полем ввода.",
+    );
+  }
+}
+
 function ShortcutsCheatsheetOverlay() {
   const sdk = useSdk();
   const navigate = useBbNavigate();
+  const activeComposer = experimental_useActiveComposer();
+  const activeComposerRef = useRef(activeComposer);
+  activeComposerRef.current = activeComposer;
 
   const cheatsheetShortcut = experimental_useCommandShortcut("cheatsheet");
   const voiceToggleShortcut = experimental_useCommandShortcut("voice-toggle");
+  const voiceToggleAltShortcut = experimental_useCommandShortcut("voice-toggle-alt");
   const voiceSendShortcut = experimental_useCommandShortcut("voice-send");
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -63,6 +81,33 @@ function ShortcutsCheatsheetOverlay() {
   const [bindings, setBindings] = useState<KeybindingEntry[]>([]);
   const [overrides, setOverrides] = useState<KeybindingOverride[]>([]);
   const [hasSmartSearch, setHasSmartSearch] = useState(false);
+
+  // macOS Option+Space produces "\u00a0" (NBSP), which BB's physical key map skips.
+  // Attach a minimal capture-free fallback ONLY while voice-toggle-alt is bound to Alt+Space.
+  const altSpaceBound =
+    (voiceToggleAltShortcut?.ariaKeyshortcuts ?? "").toLowerCase() ===
+      "alt+space" ||
+    (voiceToggleAltShortcut?.label ?? "").toLowerCase().includes("space");
+
+  useEffect(() => {
+    if (!altSpaceBound || typeof window === "undefined") return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!event.altKey || event.code !== "Space") return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+      if (event.defaultPrevented || event.isComposing) return;
+      // Only handle the macOS NBSP case that BB's built-in shortcut matcher misses
+      if (event.key !== "\u00a0") return;
+      // Respect modals and focused terminals (same contract as BB commands)
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(".xterm")) return;
+
+      event.preventDefault();
+      runVoiceCommand("toggle", activeComposerRef.current);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [altSpaceBound]);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -123,48 +168,66 @@ function ShortcutsCheatsheetOverlay() {
     };
   }, [handleToggle]);
 
+  // Skip all grouping/filtering work while the overlay is closed (zero idle CPU/allocs)
   const extraItems = useMemo<ExtraShortcutItem[]>(() => {
+    if (!open) return [];
     const items: ExtraShortcutItem[] = [];
-    if (voiceToggleShortcut?.label) {
+
+    const voiceToggleKeys = [
+      voiceToggleShortcut?.label,
+      voiceToggleAltShortcut?.label,
+    ].filter((label): label is string => Boolean(label));
+    if (voiceToggleKeys.length > 0) {
       items.push({
         id: "plugin:shortcuts-helper/voice-toggle",
         category: "Плагины и голос",
         title: "Запись голоса: старт / стоп (в черновик)",
-        keys: voiceToggleShortcut.label,
+        keys: voiceToggleKeys,
       });
     }
+
     if (voiceSendShortcut?.label) {
       items.push({
         id: "plugin:shortcuts-helper/voice-send",
         category: "Плагины и голос",
         title: "Запись голоса: остановить и отправить",
-        keys: voiceSendShortcut.label,
+        keys: [voiceSendShortcut.label],
       });
     }
+
     if (cheatsheetShortcut?.label) {
       items.push({
         id: "plugin:shortcuts-helper/cheatsheet",
         category: "Плагины и голос",
         title: "Шпаргалка шорткатов BB",
-        keys: cheatsheetShortcut.label,
+        keys: [cheatsheetShortcut.label],
       });
     }
+
     if (hasSmartSearch) {
       const smartOverride = overrides.find(
         (o) => o.command === "plugin:smart-thread-search/open",
       );
       if (smartOverride?.shortcut !== "disabled") {
+        const smartKey =
+          smartOverride?.shortcut && typeof smartOverride.shortcut === "object"
+            ? formatShortcut(smartOverride.shortcut, isMacPlatform())
+            : isMacPlatform()
+              ? "⇧⌘K"
+              : "Ctrl+Shift+K";
         items.push({
           id: "plugin:smart-thread-search/open",
           category: "Плагины и голос",
           title: "Умный поиск тредов по смыслу",
-          keys: isMacPlatform() ? "⇧⌘K" : "Ctrl+Shift+K",
+          keys: [smartKey],
         });
       }
     }
     return items;
   }, [
+    open,
     voiceToggleShortcut?.label,
+    voiceToggleAltShortcut?.label,
     voiceSendShortcut?.label,
     cheatsheetShortcut?.label,
     hasSmartSearch,
@@ -173,13 +236,15 @@ function ShortcutsCheatsheetOverlay() {
 
   const groups = useMemo<CheatsheetGroup[]>(
     () =>
-      buildCheatsheetGroups(bindings, overrides, extraItems, isMacPlatform()),
-    [bindings, overrides, extraItems],
+      open
+        ? buildCheatsheetGroups(bindings, overrides, extraItems, isMacPlatform())
+        : [],
+    [open, bindings, overrides, extraItems],
   );
 
   const visibleGroups = useMemo(
-    () => filterCheatsheetGroups(groups, filter),
-    [groups, filter],
+    () => (open ? filterCheatsheetGroups(groups, filter) : []),
+    [open, groups, filter],
   );
 
   const openKeyboardSettings = useCallback(() => {
@@ -217,7 +282,7 @@ function ShortcutsCheatsheetOverlay() {
             target.focus();
           }
         }}
-        className="flex max-h-[75vh] w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[700px]"
+        className="flex max-h-[75vh] w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]"
       >
         <DialogTitle className="sr-only">Шпаргалка шорткатов BB</DialogTitle>
         <DialogDescription className="sr-only">
@@ -235,7 +300,7 @@ function ShortcutsCheatsheetOverlay() {
             type="text"
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
-            placeholder="Фильтр по действию или клавише (например: голос, сплит, модель)…"
+            placeholder="Фильтр по действию или клавише (например: голос, space, сплит)…"
             aria-label="Фильтр шорткатов"
             className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
@@ -278,9 +343,16 @@ function ShortcutsCheatsheetOverlay() {
                         <span className="min-w-0 flex-1 truncate text-foreground">
                           {item.title}
                         </span>
-                        <kbd className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                          {item.keys}
-                        </kbd>
+                        <span className="flex shrink-0 items-center gap-1">
+                          {item.keys.map((keyLabel) => (
+                            <kbd
+                              key={keyLabel}
+                              className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                            >
+                              {keyLabel}
+                            </kbd>
+                          ))}
+                        </span>
                       </li>
                     ))}
                   </ul>
@@ -315,12 +387,16 @@ export default definePluginApp((app) => {
     title: "Запись голоса: старт / стоп (в черновик)",
     defaultShortcut: { key: "v", alt: true },
     run: ({ composer }) => {
-      const outcome = triggerVoiceInput("toggle", composer);
-      if (outcome.action === "unavailable") {
-        toast.info(
-          "Кнопка записи голоса не найдена — откройте чат с полем ввода.",
-        );
-      }
+      runVoiceCommand("toggle", composer);
+    },
+  });
+
+  app.commands.register({
+    id: "voice-toggle-alt",
+    title: "Запись голоса: старт / стоп (доп. шорткат)",
+    defaultShortcut: { key: "Space", alt: true },
+    run: ({ composer }) => {
+      runVoiceCommand("toggle", composer);
     },
   });
 
@@ -328,12 +404,7 @@ export default definePluginApp((app) => {
     id: "voice-send",
     title: "Запись голоса: остановить и отправить",
     run: ({ composer }) => {
-      const outcome = triggerVoiceInput("send", composer);
-      if (outcome.action === "unavailable") {
-        toast.info(
-          "Кнопка записи голоса не найдена — откройте чат с полем ввода.",
-        );
-      }
+      runVoiceCommand("send", composer);
     },
   });
 

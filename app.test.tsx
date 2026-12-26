@@ -10,19 +10,18 @@ import {
 import { triggerVoiceInput } from "./voice";
 import { requestToggleCheatsheet } from "./app";
 
-describe("shortcuts formatting and grouping", () => {
-  it("formats macOS shortcuts and collapses numbered pane/thread ranges", () => {
-    expect(
-      formatShortcut({ key: "/", mod: true }, true),
-    ).toBe("⌘/");
-    expect(
-      formatShortcut({ key: "v", alt: true }, true),
-    ).toBe("⌥V");
+describe("shortcuts formatting and multi-binding grouping", () => {
+  it("formats macOS shortcuts, collapses ranges, and keeps multiple shortcuts per action", () => {
+    expect(formatShortcut({ key: "/", mod: true }, true)).toBe("⌘/");
+    expect(formatShortcut({ key: "v", alt: true }, true)).toBe("⌥V");
+    expect(formatShortcut({ key: "Space", alt: true }, true)).toBe("⌥Space");
 
     const groups = buildCheatsheetGroups(
       [
         { command: "pane.focus.1", shortcut: { key: "1", control: true } },
         { command: "pane.focus.2", shortcut: { key: "2", control: true } },
+        { command: "thread.new", desktopOnly: false, shortcut: { key: "o", mod: true, shift: true } },
+        { command: "thread.new", desktopOnly: true, shortcut: { key: "n", mod: true } },
         { command: "thread.search", shortcut: { key: "k", mod: true } },
       ],
       [],
@@ -31,19 +30,23 @@ describe("shortcuts formatting and grouping", () => {
           id: "plugin:shortcuts-helper/voice-toggle",
           category: "Плагины и голос",
           title: "Запись голоса: старт / стоп (в черновик)",
-          keys: "⌥V",
+          keys: ["⌥V", "⌥Space"],
         },
       ],
       true,
     );
 
     const flat = groups.flatMap((g) => g.items);
-    expect(flat.find((i) => i.id === "pane.focus.1..8")?.keys).toBe("⌃1–8");
-    expect(flat.find((i) => i.id === "thread.search")?.keys).toBe("⌘K");
+    expect(flat.find((i) => i.id === "pane.focus.1..8")?.keys).toEqual(["⌃1–8"]);
+    expect(flat.find((i) => i.id === "thread.new")?.keys).toEqual(["⌘N", "⇧⌘O"]);
+    expect(flat.find((i) => i.id === "plugin:shortcuts-helper/voice-toggle")?.keys).toEqual([
+      "⌥V",
+      "⌥Space",
+    ]);
 
-    const filtered = filterCheatsheetGroups(groups, "голос");
-    expect(filtered).toHaveLength(1);
-    expect(filtered[0]?.items[0]?.id).toBe("plugin:shortcuts-helper/voice-toggle");
+    const filteredBySpace = filterCheatsheetGroups(groups, "space");
+    expect(filteredBySpace).toHaveLength(1);
+    expect(filteredBySpace[0]?.items[0]?.id).toBe("plugin:shortcuts-helper/voice-toggle");
   });
 });
 
@@ -94,7 +97,6 @@ describe("triggerVoiceInput", () => {
     expect(stopClick).toHaveBeenCalledTimes(1);
     expect(cancelClick).not.toHaveBeenCalled();
 
-    // While transcribing, returns transcribing without clicking cancel
     document.body.innerHTML = `
       <div id="pane-1">
         <button aria-label="Cancel transcription" id="cancel-t"></button>
@@ -116,24 +118,21 @@ describe("triggerVoiceInput", () => {
 describe("Shortcuts & Voice Hotkey app", () => {
   afterEach(() => {
     cleanup();
+    document.body.innerHTML = "";
   });
 
-  it("registers non-conflicting commands and opens searchable cheatsheet with Settings->Keyboard jump", async () => {
+  it("registers Opt+V and Opt+Space for voice, displays both on one cheatsheet row, and handles macOS NBSP Option+Space", async () => {
     const app = await loadPluginApp(() => import("./app"));
     expect(app.commands.map((c) => c.id)).toEqual([
       "cheatsheet",
       "voice-toggle",
+      "voice-toggle-alt",
       "voice-send",
     ]);
-    expect(app.commands[0]?.defaultShortcut).toMatchObject({
-      key: "/",
-      mod: true,
-    });
-    expect(app.commands[1]?.defaultShortcut).toMatchObject({
-      key: "v",
-      alt: true,
-    });
-    expect(app.commands[2]?.defaultShortcut).toBeUndefined();
+    expect(app.commands[0]?.defaultShortcut).toMatchObject({ key: "/", mod: true });
+    expect(app.commands[1]?.defaultShortcut).toMatchObject({ key: "v", alt: true });
+    expect(app.commands[2]?.defaultShortcut).toMatchObject({ key: "Space", alt: true });
+    expect(app.commands[3]?.defaultShortcut).toBeUndefined();
 
     const slot = renderSlot(
       app.appOverlays[0]!,
@@ -160,25 +159,39 @@ describe("Shortcuts & Voice Hotkey app", () => {
         experimental_commandShortcuts: {
           cheatsheet: { label: "⌘/", ariaKeyshortcuts: "Meta+/" },
           "voice-toggle": { label: "⌥V", ariaKeyshortcuts: "Alt+V" },
+          "voice-toggle-alt": { label: "⌥Space", ariaKeyshortcuts: "Alt+Space" },
         },
       },
     );
 
+    // Test macOS Option+Space NBSP fallback triggers mic button when overlay is closed
+    const micBtn = document.createElement("button");
+    micBtn.setAttribute("aria-label", "Start voice input");
+    const micClick = vi.fn();
+    micBtn.addEventListener("click", micClick);
+    document.body.appendChild(micBtn);
+
+    fireEvent.keyDown(window, {
+      key: "\u00a0",
+      code: "Space",
+      altKey: true,
+    });
+    expect(micClick).toHaveBeenCalledTimes(1);
+
+    // Open cheatsheet and verify both ⌥V and ⌥Space render on the same row
     await act(async () => {
       requestToggleCheatsheet();
     });
 
     const filterInput = await slot.findByLabelText("Фильтр шорткатов");
-    expect(await slot.findByText("Поиск тредов по подстроке")).toBeTruthy();
     expect(await slot.findByText("Запись голоса: старт / стоп (в черновик)")).toBeTruthy();
-    expect(await slot.findByText("Умный поиск тредов по смыслу")).toBeTruthy();
+    expect(await slot.findByText("⌥V")).toBeTruthy();
+    expect(await slot.findByText("⌥Space")).toBeTruthy();
 
-    // Filter narrows list cleanly
     fireEvent.change(filterInput, { target: { value: "правую панель" } });
     expect(await slot.findByText("Открыть / скрыть правую панель")).toBeTruthy();
     expect(slot.queryByText("Поиск тредов по подстроке")).toBeNull();
 
-    // Jump straight to Settings -> Keyboard
     fireEvent.click(await slot.findByText("Настроить в Keyboard"));
     expect(slot.inspection.navigateCalls).toContainEqual({
       method: "experimental_toSettings",

@@ -23,7 +23,7 @@ export interface CheatsheetItem {
   id: string;
   category: string;
   title: string;
-  keys: string;
+  keys: string[];
   isCustom?: boolean;
   searchText: string;
 }
@@ -44,6 +44,7 @@ const KEY_LABELS: Record<string, string> = {
   Delete: "⌦",
   Tab: "Tab",
   " ": "Space",
+  Space: "Space",
 };
 
 export function formatShortcut(
@@ -162,7 +163,7 @@ export interface ExtraShortcutItem {
   id: string;
   category: string;
   title: string;
-  keys: string;
+  keys: string[];
 }
 
 export function buildCheatsheetGroups(
@@ -173,15 +174,35 @@ export function buildCheatsheetGroups(
 ): CheatsheetGroup[] {
   const overriddenCommands = new Set(overrides.map((o) => o.command));
 
-  // Deduplicate by command (prefer desktopOnly: true on desktop, keep first seen otherwise)
-  const byCommand = new Map<string, { entry: KeybindingEntry; rangeSuffix: string | null }>();
+  // Collect all distinct shortcuts per command (e.g. thread.new has ⌘N and ⇧⌘O)
+  const byCommand = new Map<
+    string,
+    { keys: string[]; isCustom: boolean }
+  >();
   for (const entry of bindings) {
     if (!entry.shortcut?.key) continue;
     const { key, rangeSuffix } = collapseRangeCommand(entry.command);
-    if (key === "question.select.1..9") continue; // Self-evident inside question card
+    if (key === "question.select.1..9") continue;
+
+    const formatted = rangeSuffix
+      ? formatShortcut({ ...entry.shortcut, key: rangeSuffix }, isMac)
+      : formatShortcut(entry.shortcut, isMac);
+
     const existing = byCommand.get(key);
-    if (!existing || (entry.desktopOnly && !existing.entry.desktopOnly)) {
-      byCommand.set(key, { entry, rangeSuffix });
+    if (!existing) {
+      byCommand.set(key, {
+        keys: [formatted],
+        isCustom: overriddenCommands.has(entry.command),
+      });
+    } else {
+      if (!existing.keys.includes(formatted)) {
+        // Prefer desktop-only shortcut first when present
+        if (entry.desktopOnly) existing.keys.unshift(formatted);
+        else existing.keys.push(formatted);
+      }
+      if (overriddenCommands.has(entry.command)) {
+        existing.isCustom = true;
+      }
     }
   }
 
@@ -193,32 +214,33 @@ export function buildCheatsheetGroups(
   };
 
   extraItems.forEach((extra, idx) => {
+    const uniqueKeys = [...new Set(extra.keys.filter(Boolean))];
+    if (uniqueKeys.length === 0) return;
     push({
-      ...extra,
+      id: extra.id,
+      category: extra.category,
+      title: extra.title,
+      keys: uniqueKeys,
       isCustom: false,
       order: idx,
-      searchText: `${extra.title} ${extra.keys} ${extra.id} ${extra.category}`.toLowerCase(),
+      searchText: `${extra.title} ${uniqueKeys.join(" ")} ${extra.id} ${extra.category}`.toLowerCase(),
     });
   });
 
-  for (const [cmdKey, { entry, rangeSuffix }] of byCommand.entries()) {
+  for (const [cmdKey, { keys, isCustom }] of byCommand.entries()) {
     const meta = COMMAND_META[cmdKey];
     const category =
       meta?.category ?? (cmdKey.startsWith("plugin:") ? "Плагины и голос" : "Прочее");
     const title = meta?.title ?? fallbackTitle(cmdKey);
-    const formatted = rangeSuffix
-      ? formatShortcut({ ...entry.shortcut, key: rangeSuffix }, isMac)
-      : formatShortcut(entry.shortcut, isMac);
-    const isCustom = overriddenCommands.has(entry.command);
 
     push({
       id: cmdKey,
       category,
       title,
-      keys: formatted,
+      keys,
       isCustom,
       order: meta?.order ?? 500,
-      searchText: `${title} ${formatted} ${cmdKey} ${category}`.toLowerCase(),
+      searchText: `${title} ${keys.join(" ")} ${cmdKey} ${category}`.toLowerCase(),
     });
   }
 

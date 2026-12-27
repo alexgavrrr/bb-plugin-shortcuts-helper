@@ -843,4 +843,49 @@ describe("voice auto-paragraph integration", () => {
 
     slot.lifecycle.unmount();
   });
+
+  it("10. skips target.closest on document clicks while idle, but still cancels on Cancel click during active recording", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const slot = renderSlot(
+      app.appOverlays[0]!,
+      {},
+      { composer: { text: "" } },
+    );
+
+    const unrelatedBtn = document.createElement("button");
+    unrelatedBtn.textContent = "Ordinary click";
+    document.body.appendChild(unrelatedBtn);
+
+    const idleClosestSpy = vi.spyOn(unrelatedBtn, "closest");
+    fireEvent.click(unrelatedBtn);
+    expect(idleClosestSpy).not.toHaveBeenCalled();
+
+    // Start recording -> clicking Cancel recording still checks closest and cancels auto-paragraph
+    const bar = mountVoiceBar(
+      `<button aria-label="Cancel recording" id="cancel-active"></button>
+       <button aria-label="Stop and add to draft"></button>`,
+    );
+    await flushMutations();
+
+    const cancelBtn = document.getElementById("cancel-active")!;
+    const activeClosestSpy = vi.spyOn(cancelBtn, "closest");
+    fireEvent.click(cancelBtn);
+    expect(activeClosestSpy).toHaveBeenCalledWith(
+      expect.stringContaining('button[aria-label="Cancel recording"]'),
+    );
+
+    // While suppressed, further document clicks also skip closest
+    fireEvent.click(unrelatedBtn);
+    expect(idleClosestSpy).not.toHaveBeenCalled();
+
+    beginVoiceBarExit(bar);
+    await flushMutations();
+    bar.remove();
+    await flushMutations();
+    await slot.behavior.setComposerText("После отмены");
+    expect(slot.inspection.composer.text).toBe("После отмены");
+    expect(slot.inspection.composer.focusCount).toBe(0);
+
+    slot.lifecycle.unmount();
+  });
 });

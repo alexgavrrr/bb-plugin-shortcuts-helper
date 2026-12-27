@@ -170,7 +170,13 @@ function useVoiceAutoParagraph(
     }
 
     const observer = new MutationObserver((records) => {
-      if (!mutationMayAffectVoiceControls(records)) return;
+      if (
+        !mutationMayAffectVoiceControls(records, {
+          idle: stateRef.current.kind === "idle",
+        })
+      ) {
+        return;
+      }
       const phase = detectVoiceDomPhase(document);
       applyTransition(
         onVoiceDomPhaseChange(stateRef.current, phase, buildContext()),
@@ -185,6 +191,12 @@ function useVoiceAutoParagraph(
     });
 
     const onClickCapture = (event: MouseEvent) => {
+      if (
+        stateRef.current.kind === "idle" ||
+        stateRef.current.kind === "suppressed"
+      ) {
+        return;
+      }
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest(VOICE_CANCEL_OR_SEND_SELECTOR)) {
         cancelSession();

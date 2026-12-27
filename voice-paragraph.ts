@@ -210,13 +210,64 @@ export function detectVoiceDomPhase(
   return singleActivePhase ?? "idle";
 }
 
-function nodeContainsVoiceControl(node: Node): boolean {
-  if (!(node instanceof Element)) return false;
-  if (node.hasAttribute(VOICE_CONTROLS_ATTR)) return true;
-  if (node instanceof HTMLButtonElement) {
-    return isActiveVoiceLabel(node.getAttribute("aria-label"));
-  }
-  const buttons = node.getElementsByTagName("button");
+export interface MutationFilterOptions {
+  idle?: boolean;
+}
+
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+const NON_VOICE_CONTAINER_TAGS = new Set([
+  "P",
+  "CODE",
+  "PRE",
+  "A",
+  "STRONG",
+  "EM",
+  "B",
+  "I",
+  "U",
+  "S",
+  "DEL",
+  "INS",
+  "MARK",
+  "SMALL",
+  "SUB",
+  "SUP",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "UL",
+  "OL",
+  "LI",
+  "DL",
+  "DT",
+  "DD",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "TD",
+  "TH",
+  "COLGROUP",
+  "CAPTION",
+  "BLOCKQUOTE",
+  "SVG",
+  "G",
+  "LABEL",
+  "KBD",
+  "SAMP",
+  "FIGURE",
+  "FIGCAPTION",
+  "TIME",
+  "ABBR",
+]);
+
+function subtreeHasActiveVoiceButton(el: Element): boolean {
+  const buttons = el.getElementsByTagName("button");
   for (let i = 0; i < buttons.length; i += 1) {
     const btn = buttons.item(i);
     if (btn && isActiveVoiceLabel(btn.getAttribute("aria-label"))) {
@@ -226,23 +277,76 @@ function nodeContainsVoiceControl(node: Node): boolean {
   return false;
 }
 
+function nodeListMayAffectVoiceControls(
+  nodes: NodeList,
+  getTargetInVoiceControls: () => boolean,
+): boolean {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    if (!(node instanceof Element)) continue;
+
+    if (node.hasAttribute(VOICE_CONTROLS_ATTR)) return true;
+
+    if (node instanceof HTMLButtonElement) {
+      if (
+        isActiveVoiceLabel(node.getAttribute("aria-label")) &&
+        getTargetInVoiceControls()
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    // Leaf non-button elements (e.g. <p>text</p>, <span>token</span>, <td>1</td>)
+    // cannot contain voice controls or buttons.
+    if (node.firstElementChild === null) continue;
+    if (node.namespaceURI === SVG_NAMESPACE) continue;
+
+    const tag = node.tagName;
+    if (tag === "SPAN") {
+      if (getTargetInVoiceControls() && subtreeHasActiveVoiceButton(node)) {
+        return true;
+      }
+      continue;
+    }
+    if (NON_VOICE_CONTAINER_TAGS.has(tag)) continue;
+
+    if (getTargetInVoiceControls()) {
+      if (subtreeHasActiveVoiceButton(node)) return true;
+    } else if (node.querySelector(VOICE_CONTROLS_SELECTOR) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Fast O(1)-common-case filter for MutationObserver records so chat streaming
- * and unrelated UI updates do not scan the whole document.
+ * and unrelated UI updates do not scan buttons or the whole document.
  */
 export function mutationMayAffectVoiceControls(
   records: readonly MutationRecord[],
+  options: MutationFilterOptions = {},
 ): boolean {
+  const isIdle = options.idle === true;
+
   for (let i = 0; i < records.length; i += 1) {
     const record = records[i]!;
     if (record.type === "attributes") {
       if (record.attributeName === "data-voice-transition") {
+        if (
+          isIdle &&
+          record.target instanceof Element &&
+          record.target.getAttribute("data-voice-transition") === "exiting"
+        ) {
+          continue;
+        }
         return true;
       }
       if (record.target instanceof HTMLButtonElement) {
         if (
           isActiveVoiceLabel(record.target.getAttribute("aria-label")) ||
-          isActiveVoiceLabel(record.oldValue)
+          (!isIdle && isActiveVoiceLabel(record.oldValue))
         ) {
           return true;
         }
@@ -250,11 +354,39 @@ export function mutationMayAffectVoiceControls(
       continue;
     }
     if (record.type === "childList") {
-      for (let j = 0; j < record.addedNodes.length; j += 1) {
-        if (nodeContainsVoiceControl(record.addedNodes[j]!)) return true;
+      if (
+        record.addedNodes.length === 0 &&
+        (isIdle || record.removedNodes.length === 0)
+      ) {
+        continue;
       }
-      for (let j = 0; j < record.removedNodes.length; j += 1) {
-        if (nodeContainsVoiceControl(record.removedNodes[j]!)) return true;
+
+      let targetInVoiceControls: boolean | null = null;
+      const getTargetInVoiceControls = (): boolean => {
+        if (targetInVoiceControls === null) {
+          targetInVoiceControls =
+            record.target instanceof Element &&
+            record.target.closest(VOICE_CONTROLS_SELECTOR) !== null;
+        }
+        return targetInVoiceControls;
+      };
+
+      if (
+        nodeListMayAffectVoiceControls(
+          record.addedNodes,
+          getTargetInVoiceControls,
+        )
+      ) {
+        return true;
+      }
+      if (
+        !isIdle &&
+        nodeListMayAffectVoiceControls(
+          record.removedNodes,
+          getTargetInVoiceControls,
+        )
+      ) {
+        return true;
       }
     }
   }

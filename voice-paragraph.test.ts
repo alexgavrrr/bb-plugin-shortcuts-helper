@@ -306,6 +306,105 @@ describe("voice-paragraph pure helpers", () => {
       oldValue: "Transcribing voice input",
     } as unknown as MutationRecord;
     expect(mutationMayAffectVoiceControls([attrSwapRecord])).toBe(true);
+    expect(
+      mutationMayAffectVoiceControls([attrSwapRecord], { idle: true }),
+    ).toBe(false);
+  });
+
+  it("avoids getElementsByTagName('button') on streaming/table/chat DOM mutations and skips idle removals", () => {
+    const p = document.createElement("p");
+    p.innerHTML = "Streaming <strong>assistant</strong> token";
+    const pGetByTag = vi.spyOn(p, "getElementsByTagName");
+    const pQuery = vi.spyOn(p, "querySelector");
+
+    const table = document.createElement("table");
+    table.innerHTML = "<tbody><tr><td>123</td></tr></tbody>";
+    const tableGetByTag = vi.spyOn(table, "getElementsByTagName");
+    const tableQuery = vi.spyOn(table, "querySelector");
+
+    const leafDiv = document.createElement("div");
+    leafDiv.textContent = "Streaming text chunk";
+    const leafDivQuery = vi.spyOn(leafDiv, "querySelector");
+    const leafDivGetByTag = vi.spyOn(leafDiv, "getElementsByTagName");
+
+    const chatDiv = document.createElement("div");
+    chatDiv.innerHTML = '<p>Reply</p><button aria-label="Copy">Copy</button>';
+    const chatGetByTag = vi.spyOn(chatDiv, "getElementsByTagName");
+
+    const removedThread = document.createElement("div");
+    removedThread.innerHTML =
+      '<div data-promptbox-voice-controls><button aria-label="Stop and add to draft"></button></div>';
+    const removedQuery = vi.spyOn(removedThread, "querySelector");
+
+    const streamingRecords = [
+      {
+        type: "childList",
+        target: document.body,
+        addedNodes: [p, table, leafDiv, chatDiv] as unknown as NodeList,
+        removedNodes: [removedThread] as unknown as NodeList,
+        oldValue: null,
+        attributeName: null,
+      } as unknown as MutationRecord,
+    ];
+
+    expect(
+      mutationMayAffectVoiceControls(streamingRecords, { idle: true }),
+    ).toBe(false);
+    expect(pGetByTag).not.toHaveBeenCalled();
+    expect(pQuery).not.toHaveBeenCalled();
+    expect(tableGetByTag).not.toHaveBeenCalled();
+    expect(tableQuery).not.toHaveBeenCalled();
+    expect(leafDivGetByTag).not.toHaveBeenCalled();
+    expect(leafDivQuery).not.toHaveBeenCalled();
+    expect(chatGetByTag).not.toHaveBeenCalledWith("button");
+    expect(removedQuery).not.toHaveBeenCalled();
+
+    // Active session still detects removed voice controls
+    expect(
+      mutationMayAffectVoiceControls(streamingRecords, { idle: false }),
+    ).toBe(true);
+
+    // Still detects nested voice controls added inside a composer wrapper while idle
+    const composer = document.createElement("div");
+    composer.innerHTML =
+      '<div data-promptbox-voice-controls><button aria-label="Stop and add to draft"></button></div>';
+    expect(
+      mutationMayAffectVoiceControls(
+        [
+          {
+            type: "childList",
+            target: document.body,
+            addedNodes: [composer] as unknown as NodeList,
+            removedNodes: [] as unknown as NodeList,
+            oldValue: null,
+            attributeName: null,
+          } as unknown as MutationRecord,
+        ],
+        { idle: true },
+      ),
+    ).toBe(true);
+
+    // Still detects active voice button added inside an existing voice controls bar
+    const controls = document.createElement("div");
+    controls.setAttribute("data-promptbox-voice-controls", "");
+    const wrappedBtn = document.createElement("span");
+    wrappedBtn.innerHTML =
+      '<button aria-label="Stop and add to draft"></button>';
+    expect(
+      mutationMayAffectVoiceControls(
+        [
+          {
+            type: "childList",
+            target: controls,
+            addedNodes: [wrappedBtn] as unknown as NodeList,
+            removedNodes: [] as unknown as NodeList,
+            oldValue: null,
+            attributeName: null,
+          } as unknown as MutationRecord,
+        ],
+        { idle: true },
+      ),
+    ).toBe(true);
   });
 });
 
